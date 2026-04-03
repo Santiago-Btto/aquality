@@ -1,8 +1,10 @@
 import { useState, useEffect } from 'react';
-import { collection, onSnapshot, addDoc, serverTimestamp, doc, updateDoc, increment } from 'firebase/firestore';
-import { db } from '../firebase/config';
-import { format } from 'date-fns';
-import { es } from 'date-fns/locale';
+import {
+  collection, onSnapshot, addDoc,
+  serverTimestamp, doc, updateDoc, increment
+} from 'firebase/firestore';
+import { db, storage } from '../firebase/config';
+import { ref, uploadBytes, getDownloadURL } from 'firebase/storage';
 import { Search } from 'lucide-react';
 
 export default function Pedidos() {
@@ -19,9 +21,11 @@ export default function Pedidos() {
     pagado: false,
     metodoPago: '',
     nota: '',
+    foto: null,
   });
   const [enviando, setEnviando] = useState(false);
   const [exito, setExito] = useState(false);
+  const [subiendoFoto, setSubiendoFoto] = useState(false);
 
   useEffect(() => {
     const u1 = onSnapshot(collection(db, 'clientes'), snap =>
@@ -30,6 +34,13 @@ export default function Pedidos() {
       if (snap.exists()) setProductos(snap.data());
     });
     return () => { u1(); u2(); };
+  }, []);
+
+  // Cerrar dropdown al hacer click fuera
+  useEffect(() => {
+    const cerrar = () => setMostrarLista(false);
+    document.addEventListener('click', cerrar);
+    return () => document.removeEventListener('click', cerrar);
   }, []);
 
   const clientesFiltrados = clientes.filter(c =>
@@ -49,24 +60,47 @@ export default function Pedidos() {
 
   const soloNumeros = (val) => val.replace(/[^0-9]/g, '');
 
-  const calcularTotal = () => {
-    return (parseInt(form.bidon20 || 0) * (productos.bidon20l || 0)) +
-           (parseInt(form.bidon12 || 0) * (productos.bidon12l || 0)) +
-           (parseInt(form.sifon || 0) * (productos.sifon || 0));
+  const calcularTotal = () =>
+    (parseInt(form.bidon20 || 0) * (productos.bidon20l || 0)) +
+    (parseInt(form.bidon12 || 0) * (productos.bidon12l || 0)) +
+    (parseInt(form.sifon || 0) * (productos.sifon || 0));
+
+  const subirFoto = async (archivo, pedidoId) => {
+    if (!archivo) return null;
+    setSubiendoFoto(true);
+    try {
+      const storageRef = ref(storage, `comprobantes/${pedidoId}_${Date.now()}`);
+      await uploadBytes(storageRef, archivo);
+      const url = await getDownloadURL(storageRef);
+      return url;
+    } catch (e) {
+      console.error('Error subiendo foto:', e);
+      return null;
+    } finally {
+      setSubiendoFoto(false);
+    }
   };
 
   const registrarPedido = async () => {
     if (!clienteSeleccionado) return alert('Seleccioná un cliente');
     const total = calcularTotal();
     const devueltos = parseInt(form.envasesDevueltos || 0);
-    if (total === 0 && devueltos === 0) return alert('Agregá al menos un producto o envase devuelto');
-    if (form.pagado && !form.metodoPago) return alert('Indicá cómo pagó el cliente');
+    if (total === 0 && devueltos === 0) {
+      return alert('Agregá al menos un producto o envase devuelto');
+    }
+    if (form.pagado && !form.metodoPago) {
+      return alert('Indicá cómo pagó el cliente');
+    }
 
     setEnviando(true);
     try {
-      const totalEnvasesDados = parseInt(form.bidon20 || 0) + parseInt(form.bidon12 || 0) + parseInt(form.sifon || 0);
+      const totalEnvasesDados =
+        parseInt(form.bidon20 || 0) +
+        parseInt(form.bidon12 || 0) +
+        parseInt(form.sifon || 0);
 
-      await addDoc(collection(db, 'pedidos'), {
+      // Crear el pedido
+      const pedidoRef = await addDoc(collection(db, 'pedidos'), {
         clienteId: clienteSeleccionado.id,
         clienteNombre: clienteSeleccionado.nombre,
         items: [
@@ -79,22 +113,36 @@ export default function Pedidos() {
         pagado: form.pagado,
         metodoPago: form.pagado ? form.metodoPago : null,
         nota: form.nota,
+        fotoUrl: null,
         fecha: serverTimestamp(),
       });
 
-      // Actualizar cliente — ultimoPedido se resetea a ahora (reinicia el contador de semanas)
+      // Subir foto si es transferencia y hay archivo
+      if (form.foto && form.metodoPago === 'transferencia') {
+        const url = await subirFoto(form.foto, pedidoRef.id);
+        if (url) {
+          await updateDoc(doc(db, 'pedidos', pedidoRef.id), { fotoUrl: url });
+        }
+      }
+
+      // Actualizar datos del cliente
       await updateDoc(doc(db, 'clientes', clienteSeleccionado.id), {
-        ultimoPedido: serverTimestamp(), // ← esto reinicia el estado a verde
+        ultimoPedido: serverTimestamp(), // ← reinicia el contador de semanas a verde
         envasesDados: increment(totalEnvasesDados),
         envasesDevueltos: increment(devueltos),
         saldo: form.pagado ? 0 : increment(total),
         ...(form.pagado && form.metodoPago ? { metodoPago: form.metodoPago } : {}),
       });
 
-      setForm({ bidon20: '', bidon12: '', sifon: '', envasesDevueltos: '', pagado: false, metodoPago: '', nota: '' });
+      // Resetear formulario
+      setForm({
+        bidon20: '', bidon12: '', sifon: '',
+        envasesDevueltos: '', pagado: false,
+        metodoPago: '', nota: '', foto: null,
+      });
       limpiarCliente();
       setExito(true);
-      setTimeout(() => setExito(false), 3000);
+      setTimeout(() => setExito(false), 3500);
     } catch (e) {
       alert('Error al registrar: ' + e.message);
     }
@@ -108,7 +156,11 @@ export default function Pedidos() {
       <h1 className="page-title">Nuevo Pedido</h1>
 
       {exito && (
-        <div style={{ background: '#e8f5e9', border: '1px solid #4caf50', borderRadius: 8, padding: '12px 16px', marginBottom: 16, color: '#2e7d32', fontWeight: 600 }}>
+        <div style={{
+          background: '#e8f5e9', border: '1px solid #4caf50',
+          borderRadius: 8, padding: '12px 16px', marginBottom: 16,
+          color: '#2e7d32', fontWeight: 600,
+        }}>
           ✅ Pedido registrado correctamente
         </div>
       )}
@@ -118,8 +170,11 @@ export default function Pedidos() {
         {/* Buscador de cliente */}
         <div className="form-group" style={{ position: 'relative' }}>
           <label>Cliente</label>
-          <div style={{ position: 'relative' }}>
-            <Search size={15} style={{ position: 'absolute', left: 12, top: '50%', transform: 'translateY(-50%)', color: 'var(--gris-medio)' }} />
+          <div style={{ position: 'relative' }} onClick={e => e.stopPropagation()}>
+            <Search size={15} style={{
+              position: 'absolute', left: 12, top: '50%',
+              transform: 'translateY(-50%)', color: 'var(--gris-medio)',
+            }} />
             <input
               value={busqueda}
               onChange={e => {
@@ -132,32 +187,48 @@ export default function Pedidos() {
               style={{ paddingLeft: 36 }}
             />
             {clienteSeleccionado && (
-              <button onClick={limpiarCliente} style={{
-                position: 'absolute', right: 10, top: '50%', transform: 'translateY(-50%)',
-                background: 'none', border: 'none', cursor: 'pointer', color: 'var(--gris-medio)', fontSize: '1rem'
-              }}>✕</button>
+              <button
+                onClick={limpiarCliente}
+                style={{
+                  position: 'absolute', right: 10, top: '50%',
+                  transform: 'translateY(-50%)', background: 'none',
+                  border: 'none', cursor: 'pointer', color: 'var(--gris-medio)', fontSize: '1rem',
+                }}
+              >✕</button>
             )}
           </div>
 
-          {/* Dropdown */}
+          {/* Dropdown resultados */}
           {mostrarLista && busqueda && !clienteSeleccionado && (
-            <div style={{
-              position: 'absolute', top: '100%', left: 0, right: 0, zIndex: 50,
-              background: 'white', border: '1px solid var(--borde)', borderRadius: 8,
-              boxShadow: '0 4px 12px rgba(0,0,0,0.1)', maxHeight: 220, overflowY: 'auto',
-            }}>
+            <div
+              onClick={e => e.stopPropagation()}
+              style={{
+                position: 'absolute', top: '100%', left: 0, right: 0, zIndex: 50,
+                background: 'white', border: '1px solid var(--borde)', borderRadius: 8,
+                boxShadow: '0 4px 16px rgba(0,0,0,0.1)', maxHeight: 240, overflowY: 'auto',
+              }}
+            >
               {clientesFiltrados.length === 0 ? (
-                <div style={{ padding: '12px 16px', color: 'var(--gris-medio)', fontSize: '0.88rem' }}>Sin resultados</div>
+                <div style={{ padding: '12px 16px', color: 'var(--gris-medio)', fontSize: '0.88rem' }}>
+                  Sin resultados para "{busqueda}"
+                </div>
               ) : clientesFiltrados.map(c => (
-                <div key={c.id} onClick={() => seleccionarCliente(c)} style={{
-                  padding: '10px 16px', cursor: 'pointer', fontSize: '0.9rem',
-                  borderBottom: '1px solid var(--borde)',
-                }}
+                <div
+                  key={c.id}
+                  onClick={() => seleccionarCliente(c)}
+                  style={{
+                    padding: '10px 16px', cursor: 'pointer',
+                    borderBottom: '1px solid var(--borde)',
+                    transition: 'background 0.1s',
+                  }}
                   onMouseEnter={e => e.currentTarget.style.background = 'var(--naranja-light)'}
                   onMouseLeave={e => e.currentTarget.style.background = 'white'}
                 >
-                  <div style={{ fontWeight: 600 }}>{c.nombre}</div>
-                  <div style={{ fontSize: '0.78rem', color: 'var(--gris-medio)' }}>{c.direccion}</div>
+                  <div style={{ fontWeight: 600, fontSize: '0.9rem' }}>{c.nombre}</div>
+                  <div style={{ fontSize: '0.78rem', color: 'var(--gris-medio)' }}>
+                    📍 {c.direccion || 'Sin dirección'} &nbsp;|&nbsp;
+                    💰 Deuda: ${(c.saldo || 0).toLocaleString('es-AR')}
+                  </div>
                 </div>
               ))}
             </div>
@@ -166,9 +237,14 @@ export default function Pedidos() {
 
         {/* Info del cliente seleccionado */}
         {clienteSeleccionado && (
-          <div style={{ background: 'var(--naranja-light)', borderRadius: 8, padding: '10px 14px', marginBottom: '1rem', fontSize: '0.85rem' }}>
+          <div style={{
+            background: 'var(--naranja-light)', borderRadius: 8,
+            padding: '10px 14px', marginBottom: '1rem', fontSize: '0.85rem',
+            border: '1px solid #fed7aa',
+          }}>
             📍 {clienteSeleccionado.direccion || 'Sin dirección'} &nbsp;|&nbsp;
             📞 {clienteSeleccionado.telefono || '—'} &nbsp;|&nbsp;
+            💧 Envases: {(clienteSeleccionado.envasesDados || 0) - (clienteSeleccionado.envasesDevueltos || 0)} &nbsp;|&nbsp;
             💰 Deuda: <strong>${(clienteSeleccionado.saldo || 0).toLocaleString('es-AR')}</strong>
           </div>
         )}
@@ -182,7 +258,9 @@ export default function Pedidos() {
           ].map(({ key, label, precio }) => (
             <div key={key} className="form-group" style={{ margin: 0 }}>
               <label>{label}</label>
-              <div style={{ fontSize: '0.78rem', color: 'var(--naranja)', marginBottom: 4 }}>${precio || 0} c/u</div>
+              <div style={{ fontSize: '0.78rem', color: 'var(--naranja)', marginBottom: 4 }}>
+                ${precio || 0} c/u
+              </div>
               <input
                 inputMode="numeric"
                 value={form[key]}
@@ -205,59 +283,122 @@ export default function Pedidos() {
 
         <div className="form-group">
           <label>Nota (opcional)</label>
-          <input value={form.nota} onChange={e => setForm({ ...form, nota: e.target.value })} placeholder="Ej: dejar en portería" />
+          <input
+            value={form.nota}
+            onChange={e => setForm({ ...form, nota: e.target.value })}
+            placeholder="Ej: dejar en portería, llamar antes..."
+          />
         </div>
 
-        {/* Resumen */}
-        <div style={{ background: 'var(--gris-claro)', borderRadius: 8, padding: '1rem', marginBottom: '1rem' }}>
+        {/* Resumen total */}
+        <div style={{
+          background: 'var(--gris-claro)', borderRadius: 8,
+          padding: '1rem', marginBottom: '1rem',
+          border: '1px solid var(--borde)',
+        }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '1.1rem', fontWeight: 700 }}>
             <span>Total del pedido:</span>
-            <span style={{ color: 'var(--naranja)' }}>$ {total.toLocaleString('es-AR', { minimumFractionDigits: 2 })}</span>
+            <span style={{ color: 'var(--naranja)' }}>
+              $ {total.toLocaleString('es-AR', { minimumFractionDigits: 2 })}
+            </span>
           </div>
+          {clienteSeleccionado && (clienteSeleccionado.saldo || 0) > 0 && (
+            <div style={{ fontSize: '0.83rem', color: '#c62828', marginTop: 4 }}>
+              ⚠️ Deuda anterior: ${(clienteSeleccionado.saldo || 0).toLocaleString('es-AR')}
+            </div>
+          )}
         </div>
 
         {/* Checkbox pagó */}
         <div>
-          <label style={{ display: 'flex', alignItems: 'center', gap: 10, cursor: 'pointer', fontSize: '0.95rem', fontWeight: 500 }}>
+          <label style={{
+            display: 'flex', alignItems: 'center', gap: 10,
+            cursor: 'pointer', fontSize: '0.95rem', fontWeight: 500,
+          }}>
             <input
               type="checkbox"
               checked={form.pagado}
-              onChange={e => setForm({ ...form, pagado: e.target.checked, metodoPago: '' })}
+              onChange={e => setForm({ ...form, pagado: e.target.checked, metodoPago: '', foto: null })}
               style={{ width: 18, height: 18, cursor: 'pointer', accentColor: 'var(--naranja)' }}
             />
             Pagó en este momento
           </label>
 
-          {/* Método de pago — aparece solo si marcó pagó */}
+          {/* Método de pago — solo si marcó pagó */}
           {form.pagado && (
             <div style={{
-              marginTop: '0.75rem', padding: '1rem', background: '#e8f5e9',
-              borderRadius: 8, border: '1px solid #a5d6a7',
-              display: 'flex', gap: '0.75rem', alignItems: 'center'
+              marginTop: '0.75rem', padding: '1rem',
+              background: '#f0fdf4', borderRadius: 8,
+              border: '1px solid #bbf7d0',
             }}>
-              <span style={{ fontSize: '0.88rem', fontWeight: 600, color: '#2e7d32' }}>¿Cómo pagó?</span>
-              {[
-                { val: 'efectivo', label: '💵 Efectivo' },
-                { val: 'transferencia', label: '💳 Transferencia' },
-              ].map(({ val, label }) => (
-                <button key={val} onClick={() => setForm({ ...form, metodoPago: val })} style={{
-                  padding: '7px 16px', borderRadius: 8, border: '2px solid',
-                  borderColor: form.metodoPago === val ? '#2e7d32' : '#a5d6a7',
-                  background: form.metodoPago === val ? '#2e7d32' : 'white',
-                  color: form.metodoPago === val ? 'white' : '#2e7d32',
-                  fontWeight: 600, cursor: 'pointer', fontSize: '0.88rem',
-                  transition: 'all 0.15s',
-                }}>
-                  {label}
-                </button>
-              ))}
+              <div style={{ fontSize: '0.88rem', fontWeight: 700, color: '#166534', marginBottom: '0.5rem' }}>
+                ¿Cómo pagó?
+              </div>
+              <div style={{ display: 'flex', gap: '0.75rem' }}>
+                {[
+                  { val: 'efectivo', label: '💵 Efectivo' },
+                  { val: 'transferencia', label: '💳 Transferencia' },
+                ].map(({ val, label }) => (
+                  <button
+                    key={val}
+                    onClick={() => setForm({ ...form, metodoPago: val, foto: null })}
+                    style={{
+                      flex: 1, padding: '9px', borderRadius: 8, border: '2px solid',
+                      borderColor: form.metodoPago === val ? '#16a34a' : '#bbf7d0',
+                      background: form.metodoPago === val ? '#16a34a' : 'white',
+                      color: form.metodoPago === val ? 'white' : '#166534',
+                      fontWeight: 600, cursor: 'pointer', fontSize: '0.9rem',
+                      transition: 'all 0.15s',
+                    }}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+
+              {/* Foto de comprobante — solo para transferencia */}
+              {form.metodoPago === 'transferencia' && (
+                <div style={{ marginTop: '0.75rem' }}>
+                  <div style={{
+                    fontSize: '0.83rem', fontWeight: 600, color: '#166534', marginBottom: 6,
+                  }}>
+                    📎 Comprobante de transferencia (opcional)
+                  </div>
+                  <input
+                    type="file"
+                    accept="image/*"
+                    onChange={e => setForm({ ...form, foto: e.target.files[0] || null })}
+                    style={{ fontSize: '0.85rem', width: '100%' }}
+                  />
+                  {form.foto && (
+                    <div style={{
+                      fontSize: '0.8rem', color: '#166534',
+                      marginTop: 4, display: 'flex', alignItems: 'center', gap: 4,
+                    }}>
+                      ✅ {form.foto.name}
+                      <button
+                        onClick={() => setForm({ ...form, foto: null })}
+                        style={{
+                          background: 'none', border: 'none', cursor: 'pointer',
+                          color: '#dc2626', fontSize: '0.85rem',
+                        }}
+                      >✕</button>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           )}
         </div>
 
         <div style={{ display: 'flex', justifyContent: 'flex-end', marginTop: '1.25rem' }}>
-          <button className="btn-primary" onClick={registrarPedido} disabled={enviando} style={{ padding: '11px 28px' }}>
-            {enviando ? 'Guardando...' : 'Registrar Pedido'}
+          <button
+            className="btn-primary"
+            onClick={registrarPedido}
+            disabled={enviando || subiendoFoto}
+            style={{ padding: '11px 28px', fontSize: '0.95rem' }}
+          >
+            {subiendoFoto ? '📤 Subiendo foto...' : enviando ? 'Guardando...' : 'Registrar Pedido'}
           </button>
         </div>
       </div>
