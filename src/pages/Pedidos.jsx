@@ -3,8 +3,7 @@ import {
   collection, onSnapshot, addDoc,
   serverTimestamp, doc, updateDoc, increment
 } from 'firebase/firestore';
-import { db, storage } from '../firebase/config';
-import { ref, uploadBytes, getDownloadURL } from 'firebase/storage';
+import { db } from '../firebase/config';
 import { Search } from 'lucide-react';
 
 export default function Pedidos() {
@@ -20,6 +19,7 @@ export default function Pedidos() {
     envasesDevueltos: '',
     pagado: false,
     metodoPago: '',
+    montoPagado: '',
     nota: '',
     foto: null,
   });
@@ -65,14 +65,24 @@ export default function Pedidos() {
     (parseInt(form.bidon12 || 0) * (productos.bidon12l || 0)) +
     (parseInt(form.sifon || 0) * (productos.sifon || 0));
 
-  const subirFoto = async (archivo, pedidoId) => {
+    const subirFoto = async (archivo) => {
     if (!archivo) return null;
     setSubiendoFoto(true);
     try {
-      const storageRef = ref(storage, `comprobantes/${pedidoId}_${Date.now()}`);
-      await uploadBytes(storageRef, archivo);
-      const url = await getDownloadURL(storageRef);
-      return url;
+      const base64 = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result.split(',')[1]);
+        reader.onerror = reject;
+        reader.readAsDataURL(archivo);
+      });
+      const formData = new FormData();
+      formData.append('image', base64);
+      formData.append('key', import.meta.env.VITE_IMGBB_API_KEY);
+      const res = await fetch('https://api.imgbb.com/1/upload', {
+        method: 'POST', body: formData,
+      });
+      const data = await res.json();
+      return data.success ? data.data.url : null;
     } catch (e) {
       console.error('Error subiendo foto:', e);
       return null;
@@ -119,7 +129,7 @@ export default function Pedidos() {
 
       // Subir foto si es transferencia y hay archivo
       if (form.foto && form.metodoPago === 'transferencia') {
-        const url = await subirFoto(form.foto, pedidoRef.id);
+        const url = await subirFoto(form.foto);
         if (url) {
           await updateDoc(doc(db, 'pedidos', pedidoRef.id), { fotoUrl: url });
         }
@@ -130,7 +140,9 @@ export default function Pedidos() {
         ultimoPedido: serverTimestamp(), // ← reinicia el contador de semanas a verde
         envasesDados: increment(totalEnvasesDados),
         envasesDevueltos: increment(devueltos),
-        saldo: form.pagado ? 0 : increment(total),
+        saldo: form.pagado
+        ? increment(-(parseFloat(form.montoPagado) || total))  // resta lo que pagó
+        : increment(total),
         ...(form.pagado && form.metodoPago ? { metodoPago: form.metodoPago } : {}),
       });
 
@@ -138,7 +150,8 @@ export default function Pedidos() {
       setForm({
         bidon20: '', bidon12: '', sifon: '',
         envasesDevueltos: '', pagado: false,
-        metodoPago: '', nota: '', foto: null,
+        metodoPago: '', montoPagado: '',   // ← agregar montoPagado
+        nota: '', foto: null,
       });
       limpiarCliente();
       setExito(true);
@@ -355,6 +368,60 @@ export default function Pedidos() {
                   </button>
                 ))}
               </div>
+
+              {/* Monto pagado */}
+          <div style={{ marginTop: '0.75rem' }}>
+            <div style={{ fontSize: '0.83rem', fontWeight: 700, color: '#166534', marginBottom: 6 }}>
+              ¿Cuánto pagó?
+            </div>
+            <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center' }}>
+              <div style={{ position: 'relative', flex: 1 }}>
+                <span style={{
+                  position: 'absolute', left: 10, top: '50%',
+                  transform: 'translateY(-50%)', color: '#166534', fontWeight: 700,
+                }}>$</span>
+                <input
+                  inputMode="decimal"
+                  value={form.montoPagado}
+                  onChange={e => setForm({ ...form, montoPagado: e.target.value.replace(/[^0-9.]/g, '') })}
+                  placeholder={total > 0 ? total.toLocaleString('es-AR') : '0'}
+                  style={{
+                    paddingLeft: 22, padding: '9px 12px 9px 22px',
+                    border: '1px solid #bbf7d0', borderRadius: 8,
+                    width: '100%', fontSize: '0.95rem', background: 'white',
+                  }}
+                />
+              </div>
+              <button
+                onClick={() => setForm({ ...form, montoPagado: String(total) })}
+                style={{
+                  padding: '9px 12px', borderRadius: 8, border: '1px solid #16a34a',
+                  background: 'white', color: '#16a34a', cursor: 'pointer',
+                  fontSize: '0.8rem', fontWeight: 600, whiteSpace: 'nowrap',
+                }}
+              >
+                Total (${total.toLocaleString('es-AR')})
+              </button>
+            </div>
+
+          {/* Mostrar vuelto o deuda restante */}
+          {form.montoPagado && parseFloat(form.montoPagado) > 0 && (
+            <div style={{ marginTop: 6, fontSize: '0.85rem' }}>
+              {parseFloat(form.montoPagado) >= total ? (
+                <span style={{ color: '#16a34a', fontWeight: 600 }}>
+                  ✅ Pago completo
+                  {parseFloat(form.montoPagado) > total &&
+                    ` — Vuelto: $${(parseFloat(form.montoPagado) - total).toLocaleString('es-AR')}`
+                  }
+                </span>
+              ) : (
+                <span style={{ color: '#dc2626', fontWeight: 600 }}>
+                  ⚠️ Queda debiendo: ${(total - parseFloat(form.montoPagado)).toLocaleString('es-AR')}
+                </span>
+              )}
+            </div>
+          )}
+        </div>
 
               {/* Foto de comprobante — solo para transferencia */}
               {form.metodoPago === 'transferencia' && (
